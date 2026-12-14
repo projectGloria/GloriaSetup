@@ -162,6 +162,7 @@ pub struct JobStatus {
     pub result: Option<Result<(), ErrorInfo>>,
     /// Set by the window (Cancel / Close mid-job); the engine stops before it commits.
     pub cancel: bool,
+    pub committed: bool,
 }
 
 pub type Shared = Arc<Mutex<JobStatus>>;
@@ -245,7 +246,6 @@ pub struct App {
     pub status: JobStatus,
     /// The page the app opened on; preview "Cancel" returns there.
     pub home: Page,
-    sys: SystemDirs,
     pub check: FolderCheck,
     /// GloriaSetup credit image for the done screens.
     pub credit: Option<Image>,
@@ -283,7 +283,6 @@ impl App {
             job_t0: 0.0,
             status: JobStatus::default(),
             home: Page::Welcome,
-            sys: system_dirs(),
             check: FolderCheck { final_dir: PathBuf::new() },
             credit: None,
             gloria: None,
@@ -398,7 +397,7 @@ impl App {
 
     /// Re-validates the folder field (cheap: no disk writes).
     pub fn recheck(&mut self) {
-        self.check = check_folder(&self.folder, &self.info, &self.sys);
+        self.check = check_folder(&self.folder, &self.info);
     }
 
     pub fn can_start(&self) -> bool {
@@ -574,7 +573,7 @@ impl App {
     pub fn freeze_progress(&mut self, pct: f32) {
         let n = self.info.files.len().max(1);
         let f = &self.info.files[((pct / 100.0 * n as f32) as usize).min(n - 1)];
-        self.status = JobStatus { pct, file: format!(r"{}\{}", self.check.final_dir.display(), f), result: None, cancel: false };
+        self.status = JobStatus { pct, file: format!(r"{}\{}", self.check.final_dir.display(), f), result: None, cancel: false, committed: false };
     }
 
     pub fn title(&self) -> String {
@@ -584,23 +583,8 @@ impl App {
 
 /// Resolves the folder field and applies the "append \<Name>" rule: a folder that exists, is not empty and is not
 /// an install of this app gets the app name added.
-pub fn check_folder(raw: &str, info: &AppInfo, sys: &SystemDirs) -> FolderCheck {
+pub fn check_folder(raw: &str, info: &AppInfo) -> FolderCheck {
     let raw = raw.trim().trim_matches('"');
     let p = PathBuf::from(raw.trim_end_matches(['\\', '/']).to_string() + if raw.len() <= 3 { "\\" } else { "" });
-    let root = match paths::check_install_dir(&p, sys, &info.data_paths()) {
-        Ok(()) => false,
-        // A shared root is only ever a parent: always append \<Name>.
-        Err(paths::PathProblem::SharedRoot) => true,
-        Err(_) => return FolderCheck { final_dir: p },
-    };
-    let ours = p.join(gloria_core::manifest::INSTALL_MANIFEST_NAME).exists();
-    let non_empty = std::fs::read_dir(&p).map(|mut d| d.next().is_some()).unwrap_or(false);
-    if root || (non_empty && !ours) {
-        let fin = p.join(paths::sanitize_file_name(info.name()));
-        if paths::check_install_dir(&fin, sys, &info.data_paths()).is_ok() {
-            return FolderCheck { final_dir: fin };
-        }
-    }
-    FolderCheck { final_dir: p }
+    FolderCheck { final_dir: crate::engine::resolve_dir(&info.m.app, &p).unwrap_or(p) }
 }
-

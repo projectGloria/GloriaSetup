@@ -6,7 +6,7 @@
 
 Per-user Windows installer stub, packager CLI, and GitHub Action for projectGloria apps — no admin rights, single executable.
 
-<img src="https://img.shields.io/badge/Rust-1.80%2B-468437?style=flat-square" alt="Rust 1.80+" />
+<img src="https://img.shields.io/badge/Rust-1.88%2B-468437?style=flat-square" alt="Rust 1.88+" />
 <img src="https://img.shields.io/npm/v/gloria-setup?style=flat-square&color=2b2d34&label=version" alt="Version" />
 <img src="https://img.shields.io/badge/Windows-x64-2b2d34?style=flat-square" alt="Platform" />
 <img src="https://img.shields.io/github/last-commit/projectGloria/GloriaSetup?style=flat-square&color=468437" alt="Last commit" />
@@ -84,7 +84,7 @@ The `gloria-setup` package bundles `gloria-pack.exe` and `gloria-stub.exe` and e
 
 ### From source
 
-Requires Rust 1.80+ (`x86_64-pc-windows-msvc`) on Windows 10/11:
+Requires Rust 1.88+ (`x86_64-pc-windows-msvc`) on Windows 10/11:
 
 ```powershell
 cargo build --release -p gloria-stub -p gloria-pack

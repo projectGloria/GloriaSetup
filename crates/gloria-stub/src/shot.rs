@@ -37,7 +37,14 @@ pub fn render(g: &Gfx, app: &App, inp: Input, scale: f32, path: &Path) -> Result
         {
             let mut p = Painter::new(g, dc, &mut res, scale)?;
             // `now` is far past every animation start, so pages and modals are fully in.
-            ui::draw(&mut p, app, inp, 10.0);
+            let frame = ui::draw(&mut p, app, inp, 10.0);
+            #[cfg(test)]
+            for hit in frame.hits.iter().filter(|hit| hit.enabled && hit.act != Act::Noop) {
+                let r = hit.r;
+                assert!(r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= W && r.y + r.h <= H,
+                    "control outside preview on {:?}: {:?}", app.page, hit);
+            }
+            drop(frame);
         }
         rt.EndDraw(None, None)?;
         if let Some(dir) = path.parent() {
@@ -72,4 +79,21 @@ pub fn all(dir: &Path, scale: f32, mut make: impl FnMut(&str) -> App) -> Result<
         }
     }
     Ok(n)
+}
+
+#[test]
+fn localized_controls_at_high_dpi() {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+    let dir = std::env::temp_dir().join(format!("GloriaSetup-preview-{}", crate::sys::rand_suffix()));
+    std::fs::create_dir(&dir).unwrap();
+    let count = all(&dir, 1.5, |lang| {
+        let g = Gfx::new(lang).unwrap();
+        let info = crate::preview_info(crate::RuntimeManifest::sample(), crate::load_icon(&g,None).unwrap());
+        let strings = crate::strings(lang, &info);
+        App::new(info, strings, true)
+    }).unwrap();
+    assert_eq!(count, LANGS.len() * (PAGE_IDS.len() + EXTRA_IDS.len()));
+    std::fs::remove_dir_all(dir).unwrap();
+    unsafe { CoUninitialize(); }
 }

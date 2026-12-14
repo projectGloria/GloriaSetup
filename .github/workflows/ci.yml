@@ -10,6 +10,13 @@ permissions:
   contents: read
 
 jobs:
+  minimum-rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: rustup toolchain install 1.88.0 --profile minimal
+      - run: cargo +1.88.0 check --workspace --locked
+
   test:
     runs-on: windows-latest
     env:
@@ -43,6 +50,16 @@ jobs:
           $mb = (Get-Item target\release\gloria-stub.exe).Length / 1MB
           "gloria-stub.exe: {0:N2} MB" -f $mb
           if ($mb -ge 5) { throw 'the stub must stay under 5 MB' }
+
+      - name: Render installer pages in every language
+        shell: pwsh
+        run: |
+          $shots = Join-Path $env:RUNNER_TEMP 'installer-screens'
+          $p = Start-Process -FilePath target/release/gloria-stub.exe -ArgumentList "--screenshot `"$shots`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Screenshot rendering failed" }
+          foreach ($lang in 'en','es','fr','tr') {
+            if (!(Test-Path "$shots/$lang/welcome.png")) { throw "Missing $lang preview" }
+          }
 
       - name: Verify npm package
         shell: pwsh

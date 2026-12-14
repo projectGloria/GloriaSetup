@@ -185,7 +185,14 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           if npm view "gloria-setup@$VERSION" version >/dev/null 2>&1; then
-            echo "gloria-setup@$VERSION is already published; skipping npm publish."
+            set -euo pipefail
+            tmp="$(mktemp -d)"
+            npm pack "gloria-setup@$VERSION" --ignore-scripts --pack-destination "$tmp" >/dev/null
+            tar -xzf "$tmp"/*.tgz -C "$tmp"
+            for exe in gloria-pack.exe gloria-stub.exe; do
+              cmp "bin/$exe" "$tmp/package/bin/$exe" || { echo "::error::npm binary differs from release artifact"; exit 1; }
+            done
+            echo "Existing npm binaries verified."
             echo "published=true" >> "$GITHUB_OUTPUT"
           else
             echo "published=false" >> "$GITHUB_OUTPUT"

@@ -169,14 +169,13 @@ All work happens in `<install>\.gloria\` (hidden, same volume, so renames are at
 4. **Finalize:** delete the journal (this is the commit point), then `.gloria`, then shortcuts and the data purge.
 5. **Rollback** on any failure before the commit point, in this run or the next: in reverse, an obsolete file whose
    original is missing comes back from backup; a placed file goes back to staging and its backup goes back into
-   place; new folders are removed. The journal is deleted last, so a crash during rollback just rolls back again.
+   place; new folders are removed. Retire the journal before deleting staging so a retry can distinguish restored files.
    Which step a file reached is read from which files exist, so the journal never needs rewriting.
 
 Every setup and uninstaller run checks for a journal before doing anything else (after closing the app). A journal
 names its app id, so a half-done fresh install is still recognised as "ours" and not treated as a foreign folder.
-`.gloria` without a journal is leftover work and is deleted, never restored from. Known gap: a crash between the
-registry write and deleting the journal rolls the files back but leaves the registry one version ahead until the
-next setup run rewrites it.
+`.gloria` without a journal is leftover work and is deleted, never restored from. Before committing, setup saves the prior uninstall values in the work folder.
+Recovery restores that snapshot before replaying file changes. Older journals can lack this snapshot.
 
 Debug builds of the stub exit with code 99 just before rename `n` when `GLORIA_TEST_CRASH_AT=n` is set (`n = renames`
 is the registry write, `renames + 1` deleting the journal). The e2e tests use it to kill an update at each step.
@@ -407,3 +406,7 @@ exists; the stub stays "clean" (no self-modification, no network, no packed/encr
    `gloria-pack` (tested with a self-signed certificate), the action (tested by CI on the dummy), CI and release
    workflows, `assets/social-preview.png`.
 5. **Pilot.** OmniConvert migrated in its own repo (separate session).
+
+## Resuming a partially published release
+
+If the GitHub release succeeded and npm or the major alias failed, inspect the failed job and verify the released assets against SHA256SUMS.txt. Use the Gloria release playbook to retry failed jobs in the original workflow run with the original artifacts. A fresh dispatch rejects the existing release tag. If npm already has the version, verify its bundled executables match the release before resuming. Keep the major alias unchanged until both distributions agree.

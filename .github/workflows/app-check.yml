@@ -205,6 +205,9 @@ jobs:
               $out = & npm @a 2>&1
               if ($LASTEXITCODE -eq 0) { return $out }
             }
+            if ($a[0] -eq 'view' -and $a[1] -like 'gloria-setup@*' -and ($out | Out-String) -match 'No match found for version') {
+              return ''
+            }
             $out | Write-Host
             throw "npm $($a -join ' ') failed"
           }

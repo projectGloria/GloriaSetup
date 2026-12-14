@@ -223,6 +223,11 @@ pub fn recover(dir: &Path) -> io::Result<Recovered> {
         }
     }
 
+    for r in places.iter().chain(&obsolete).chain(&dirs) {
+        for base in [dir, &backup, &staging] {
+            crate::install_manifest::check_plain_path(&base.join(r))?;
+        }
+    }
     // Reverse order: obsolete files first, then placed files from last to first.
     for r in obsolete.iter().rev() {
         let (orig, bak) = (dir.join(r), backup.join(r));
@@ -244,8 +249,7 @@ pub fn recover(dir: &Path) -> io::Result<Recovered> {
     for d in dirs.iter().rev() {
         let _ = fs::remove_dir(dir.join(d));
     }
-    // Everything is back; the journal goes last, so a second crash during recovery just recovers again.
-    remove_tree_no_follow(&staging, false, &mut |_| {})?;
+    // Staging is replay evidence. Retire the journal before discarding any of it.
     fs::remove_file(work.join(JOURNAL))?;
     remove_tree_no_follow(&work, false, &mut |_| {})?;
     if created_dir {
@@ -346,6 +350,24 @@ mod tests {
         assert_eq!(recover(&dir).unwrap(), Recovered::RolledBack);
         assert_eq!(snapshot(&dir), before);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn failed_cleanup_keeps_replay_evidence() {
+        let dir = tmp("cleanup");
+        old_install(&dir);
+        let before = snapshot(&dir);
+        let commit = Commit::begin(&dir, "App", stage(&dir), vec![], false).unwrap();
+        commit.apply(|_| true).unwrap();
+        let journal = work_dir(&dir).join(JOURNAL);
+        use std::os::windows::fs::OpenOptionsExt;
+        let guard = fs::OpenOptions::new().read(true).share_mode(1).open(&journal).unwrap();
+        assert!(recover(&dir).is_err());
+        drop(guard);
+        recover(&dir).unwrap();
+        assert_eq!(snapshot(&dir), before);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

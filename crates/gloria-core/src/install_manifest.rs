@@ -11,6 +11,19 @@ use crate::archive::{safe_rel_path, FileEntry};
 use crate::manifest::{INSTALL_MANIFEST_NAME, WORK_DIR};
 use crate::paths::is_within;
 
+/// Reject redirects along the entire existing path, including junction ancestors.
+pub fn check_plain_path(path: &Path) -> io::Result<()> {
+    for p in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::symlink_metadata(p) {
+            Ok(md) if is_reparse_point(&md) || md.file_type().is_symlink() =>
+                return Err(io::Error::other(format!("redirected path {}", p.display()))),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,7 +163,17 @@ pub fn execute_removal(plan: &[Removal], dry_run: bool) -> RemoveReport {
             Removal::File(p) | Removal::Shortcut(p) => (p, false),
             Removal::Dir(p) => (p, true),
         };
-        let Ok(md) = fs::symlink_metadata(p) else { continue };
+        if let Some(parent) = p.parent() {
+            if let Err(e) = check_plain_path(parent) {
+                r.skipped.push((p.clone(), e.to_string()));
+                continue;
+            }
+        }
+        let md = match fs::symlink_metadata(p) {
+            Ok(md) => md,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => { r.skipped.push((p.clone(), e.to_string())); continue; }
+        };
         if dry_run {
             let empty = !is_dir || fs::read_dir(p).map(|mut d| d.next().is_none()).unwrap_or(false);
             if empty || !is_dir {

@@ -419,7 +419,11 @@ fn key(st: &mut State, vk: VIRTUAL_KEY) {
         }
         VK_RETURN | VK_SPACE => {
             if let Some(a) = st.inp.focus {
-                act(st, a);
+                if st.frame.hits.iter().any(|h| h.enabled && h.act == a) || matches!(a, Act::Minimize | Act::Close) {
+                    act(st, a);
+                } else {
+                    st.inp.focus = None;
+                }
             } else if vk == VK_RETURN {
                 // Enter without focus presses the page's primary button.
                 if let Some(h) = st.frame.hits.iter().rev().find(|h| matches!(h.act, Act::Start | Act::LaunchApp) && h.enabled) {

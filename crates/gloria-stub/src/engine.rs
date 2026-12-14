@@ -44,7 +44,7 @@ impl Fail {
         }
     }
     pub const CANCELLED: &'static str = "cancelled";
-    fn cancelled() -> Fail {
+    pub fn cancelled() -> Fail {
         Fail::new(Exit::Error, Fail::CANCELLED)
     }
     pub fn is_cancel(&self) -> bool {
@@ -106,6 +106,48 @@ pub fn data_folders(app: &AppManifest, extra: &[String]) -> Vec<PathBuf> {
     out
 }
 
+fn owns(app: &AppManifest, dir: &Path) -> bool {
+    InstallManifest::load(dir).is_ok_and(|m| m.app_id == app.id) || journal::owner(dir).as_deref() == Some(&app.id)
+}
+
+pub fn preflight(src: &Source, dir: &Path, legacy: bool) -> Result<(), Fail> {
+    let app = &src.m.app;
+    paths::check_install_dir(dir, &crate::app::system_dirs(), &data_folders(app, &[]))
+        .map_err(|_| Fail::new(Exit::InvalidArgs, "err.reasonArgs"))?;
+    install_manifest::check_plain_path(dir).map_err(|e| Fail::new(Exit::InvalidArgs, e.to_string()))?;
+    if let Some(existing) = dir.ancestors().find(|d| d.is_dir()) {
+        let mut available = 0;
+        let path = windows::core::HSTRING::from(existing.as_os_str());
+        unsafe {
+            windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(&path, Some(&mut available), None, None)
+                .map_err(|e| Fail::new(Exit::Error, e.to_string()))?;
+        }
+        if available < src.m.unpacked_size {
+            return Err(Fail::new(Exit::Error, "err.reasonSpace"));
+        }
+    }
+    if (dir.join(INSTALL_MANIFEST_NAME).exists() || dir.join(WORK_DIR).exists()) && !owns(app, dir) {
+        return Err(Fail::new(Exit::InvalidArgs, "foreign or unreadable install manifest"));
+    }
+    let mut f = File::open(&src.exe).map_err(|e| Fail::io(&e, "open setup"))?;
+    payload::verify(&mut f, &src.payload).map_err(|e| Fail::new(Exit::Error, format!("err.reasonCorrupt|{e}")))?;
+    if legacy {
+        let tmp = std::env::temp_dir().join(format!("GloriaPrepare-{}", sys::rand_suffix()));
+        fs::create_dir(&tmp).map_err(|e| Fail::io(&e,"prepare"))?;
+        let result = (|| {
+            archive::unpack(archive_reader(src).map_err(|e| Fail::io(&e,"archive"))?, &tmp, |_,_| {})
+                .map_err(|e| Fail::io(&e,"prepare"))?;
+            if app.needs_webview2 {
+                ensure_webview2(&tmp.join(WEBVIEW2_DIR).join(WEBVIEW2_SETUP_NAME))?;
+            }
+            Ok(())
+        })();
+        let _ = install_manifest::remove_tree_no_follow(&tmp, false, &mut |_| {});
+        result?;
+    }
+    Ok(())
+}
+
 /// The `/D=` folder rule: `paths::check_install_dir`, plus the "append \<Name>" rule for a non-empty folder that isn't ours.
 pub fn resolve_dir(app: &AppManifest, raw: &Path) -> Result<PathBuf, PathProblem> {
     let sys = crate::app::system_dirs();
@@ -116,7 +158,7 @@ pub fn resolve_dir(app: &AppManifest, raw: &Path) -> Result<PathBuf, PathProblem
         r => r.map(|_| false)?,
     };
     // Ours: our install manifest, or the journal of an install of ours that was cut short.
-    let ours = InstallManifest::load(raw).map(|m| m.app_id == app.id).unwrap_or(false) || journal::owner(raw).as_deref() == Some(app.id.as_str());
+    let ours = owns(app, raw);
     let non_empty = fs::read_dir(raw).map(|mut d| d.next().is_some()).unwrap_or(false);
     let dir = if root || (non_empty && !ours) { raw.join(paths::sanitize_file_name(&app.name)) } else { raw.to_path_buf() };
     paths::check_install_dir(&dir, &sys, &data)?;
@@ -125,6 +167,9 @@ pub fn resolve_dir(app: &AppManifest, raw: &Path) -> Result<PathBuf, PathProblem
 
 /// Creates the folder chain up to `dir` if needed and writes/deletes a probe file. Folders it created are removed.
 pub fn write_probe(dir: &Path) -> bool {
+    if install_manifest::check_plain_path(dir).is_err() {
+        return false;
+    }
     let mut created = Vec::new();
     let mut p = Some(dir);
     while let Some(x) = p {
@@ -136,9 +181,13 @@ pub fn write_probe(dir: &Path) -> bool {
     }
     let ok = fs::create_dir_all(dir).is_ok() && {
         let probe = dir.join(format!(".gloria-probe-{}", sys::rand_suffix()));
-        let w = fs::write(&probe, b"probe").is_ok();
-        let _ = fs::remove_file(&probe);
-        w
+        match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => {
+                drop(file);
+                fs::remove_file(&probe).is_ok()
+            }
+            Err(_) => false,
+        }
     };
     for d in created {
         let _ = fs::remove_dir(d);
@@ -197,9 +246,7 @@ pub fn install(src: &Source, req: &Request, progress: Progress) -> Result<(), Fa
     }
     progress(1.0, "");
 
-    let mut f = File::open(&src.exe).map_err(|e| Fail::io(&e, "open setup"))?;
-    payload::verify(&mut f, &src.payload).map_err(|e| Fail::new(Exit::Error, format!("err.reasonCorrupt|{e}")))?;
-    drop(f);
+
     if !progress(4.0, "") {
         return Err(Fail::cancelled());
     }
@@ -251,9 +298,12 @@ pub fn install(src: &Source, req: &Request, progress: Progress) -> Result<(), Fa
     }
 
     // An earlier run that died mid-commit left a journal: put the previous version back first.
-    recover(dir)?;
+    recover(app, dir)?;
     let prev = InstallManifest::load(dir).ok().filter(|m| m.app_id == app.id);
 
+    if prev.is_none() && dir.join(INSTALL_MANIFEST_NAME).exists() {
+        return Err(Fail::new(Exit::InvalidArgs, "foreign or unreadable install manifest"));
+    }
     let created_dir = !dir.exists();
     // Every missing folder up to the first existing one, deepest first, so a failure removes all of them.
     let mut created_chain = Vec::new();
@@ -285,14 +335,16 @@ pub fn install(src: &Source, req: &Request, progress: Progress) -> Result<(), Fa
     let staged = {
         let r = archive_reader(src).map_err(|e| fail_clean(Fail::io(&e, "archive")))?;
         let mut last = 0.0f32;
-        archive::unpack(r, &staging, |rel, done| {
+        archive::unpack_checked(r, &staging, |rel, done| {
             let pct = 8.0 + 62.0 * (done as f64 / total).min(1.0) as f32;
             if pct - last >= 0.25 || last == 0.0 {
                 last = pct;
                 if !progress(pct, &dir.join(rel).to_string_lossy()) {
                     cancelled = true;
+                    return Err(io::Error::other("cancelled"));
                 }
             }
+            Ok(())
         })
     };
     if cancelled {
@@ -313,6 +365,15 @@ pub fn install(src: &Source, req: &Request, progress: Progress) -> Result<(), Fa
     }
 
     // The new install manifest is staged too, so it is swapped in (and rolled back) with the files it lists.
+    let owned: std::collections::HashSet<_> = prev.iter().flat_map(|p| &p.files).map(|e| e.path.to_lowercase()).collect();
+    for e in &entries {
+        let dest = dir.join(&e.path);
+        install_manifest::check_plain_path(&dest).map_err(|e| fail_clean(Fail::io(&e,"destination")))?;
+        if dest.exists() && (!owned.contains(&e.path.to_lowercase()) || !dest.is_file()) {
+            return Err(fail_clean(Fail::new(Exit::Error, format!("untracked destination {}", dest.display()))));
+        }
+    }
+    let incoming: std::collections::HashSet<_> = entries.iter().map(|e| e.path.to_lowercase()).collect();
     let new_dirs = InstallManifest::dirs_for(&entries);
     let prev_dirs: Vec<String> = prev.as_ref().map(|p| p.dirs.clone()).unwrap_or_default();
     // Directories: new ones we create, plus ones a previous install of ours created.
@@ -333,10 +394,15 @@ pub fn install(src: &Source, req: &Request, progress: Progress) -> Result<(), Fa
     let obsolete: Vec<String> = prev
         .iter()
         .flat_map(|p| &p.files)
-        .filter(|o| !entries.iter().any(|n| n.path.eq_ignore_ascii_case(&o.path)))
+        .filter(|o| !incoming.contains(&o.path.to_lowercase()))
         .filter(|o| safe_rel_path(&o.path).is_some())
         .map(|o| o.path.clone())
         .collect();
+    for path in &obsolete {
+        let dest = dir.join(path);
+        install_manifest::check_plain_path(&dest).map_err(|e| fail_clean(Fail::io(&e,"obsolete file")))?;
+        if dest.is_dir() { return Err(fail_clean(Fail::new(Exit::Error,"obsolete file became a directory"))); }
+    }
     let mut m = InstallManifest {
         schema: install_manifest::SCHEMA,
         app_id: app.id.clone(),
@@ -356,6 +422,7 @@ pub fn install(src: &Source, req: &Request, progress: Progress) -> Result<(), Fa
     places.push(INSTALL_MANIFEST_NAME.into());
 
     // 2. Commit: the journal goes to disk, then every rename. Old files go to `.gloria\backup`.
+    sys::snapshot_registration(&app.uninstall_key(), &work).map_err(|e| fail_clean(Fail::io(&e,"registration backup")))?;
     let commit = journal::Commit::begin(dir, &app.id, places, obsolete.clone(), created_dir).map_err(|e| fail_clean(Fail::io(&e, "journal")))?;
     let n = commit.len().max(1);
     let applied = commit.apply(|i| {
@@ -364,9 +431,9 @@ pub fn install(src: &Source, req: &Request, progress: Progress) -> Result<(), Fa
         true
     });
     let undo = |f: Fail| -> Fail {
-        match journal::recover(dir) {
+        match recover(app, dir) {
             Ok(_) => log!("rolled back; the previous version is unchanged"),
-            Err(e) => log!("rollback incomplete ({e}); the next run of this setup finishes it"),
+            Err(e) => log!("rollback incomplete ({e:?}); the next run of this setup finishes it"),
         }
         f
     };
@@ -443,7 +510,7 @@ pub fn install(src: &Source, req: &Request, progress: Progress) -> Result<(), Fa
     // 5. Finalize.
     if req.purge {
         progress(95.0, "");
-        remove_data(app, &m.data_folders, dir, false);
+        remove_data(app, &m.data_folders, dir, false)?;
     }
     sys::notify_shell();
     progress(100.0, "");
@@ -521,7 +588,15 @@ pub fn set_shortcuts(app: &AppManifest, dir: &Path, start_menu: bool, desktop: b
 
 /// Undoes an install that died mid-commit (see `gloria_core::journal`). A failure here stops the run: the backups
 /// stay where they are for the next attempt.
-fn recover(dir: &Path) -> Result<(), Fail> {
+fn recover(app: &AppManifest, dir: &Path) -> Result<(), Fail> {
+    let work = dir.join(WORK_DIR);
+    install_manifest::check_plain_path(&work).map_err(|e| Fail::io(&e,"work directory"))?;
+    if work.join(journal::JOURNAL).exists() {
+        if journal::owner(dir).as_deref() != Some(&app.id) {
+            return Err(Fail::new(Exit::InvalidArgs,"foreign journal"));
+        }
+        sys::restore_registration(&app.uninstall_key(), &work).map_err(|e| Fail::new(Exit::Error,e))?;
+    }
     match journal::recover(dir) {
         Ok(Recovered::Nothing) => Ok(()),
         Ok(Recovered::Cleaned) => {
@@ -548,17 +623,22 @@ fn crash_point(i: usize) {
 }
 
 
-/// Removes the declared data folders (never one that overlaps the install folder). Errors are logged, not fatal.
-fn remove_data(app: &AppManifest, recorded: &[String], install_dir: &Path, dry_run: bool) {
+/// Removes the declared data folders (never one that overlaps the install folder). Failures propagate to the caller.
+fn remove_data(app: &AppManifest, recorded: &[String], install_dir: &Path, dry_run: bool) -> Result<(), Fail> {
     for d in data_folders(app, recorded) {
         if is_within(&d, install_dir) || is_within(install_dir, &d) {
             log!("skipping data folder {} (overlaps the install folder)", d.display());
             continue;
         }
         let mut n = 0usize;
+        if let Some(parent) = d.parent() {
+            install_manifest::check_plain_path(parent).map_err(|e| Fail::io(&e,"data folder"))?;
+        }
         let r = install_manifest::remove_tree_no_follow(&d, dry_run, &mut |_| n += 1);
         log!("{}removed data folder {} ({n} entries): {r:?}", if dry_run { "[dry run] would have " } else { "" }, d.display());
+        r.map_err(|e| Fail::io(&e,"remove app data"))?;
     }
+    Ok(())
 }
 
 // ───────────────────────────── WebView2 ─────────────────────────────
@@ -626,12 +706,47 @@ pub struct Migration<'a> {
     pub silent: bool,
 }
 
+pub fn resume(app: &AppManifest) -> Result<(), Fail> {
+    if let Some(ex) = detect(app) {
+        if journal::owner(&ex.dir).as_deref() == Some(&app.id) {
+            recover(app, &ex.dir)?;
+        }
+    }
+    let backup = backup_dir(app);
+    if backup.exists() {
+        install_manifest::check_plain_path(&backup).map_err(|e| Fail::io(&e,"migration backup"))?;
+        let record = backup.join("folders.json");
+        if !record.exists() && !backup.join("0").exists() {
+            return Err(Fail::new(Exit::Error,format!("unknown migration backup kept at {}", backup.display())));
+        }
+        if record.exists() {
+            let data = fs::read(&record).map_err(|e| Fail::io(&e,"migration record"))?;
+            if serde_json::from_slice::<Vec<String>>(&data).ok().as_ref() != Some(&app.data_folders) {
+                return Err(Fail::new(Exit::Error,format!("migration paths changed, backup kept at {}",backup.display())));
+            }
+        }
+        let entries = fs::read_dir(&backup).map_err(|e| Fail::io(&e,"migration backup"))?;
+        for entry in entries {
+            let name = entry.map_err(|e| Fail::io(&e,"migration backup"))?.file_name();
+            if name != "folders.json" && !(0..app.data_folders.len()).any(|i| name == std::ffi::OsString::from(i.to_string())) {
+                return Err(Fail::new(Exit::Error,format!("unmatched migration backup kept at {}",backup.display())));
+            }
+        }
+        migrate(&Migration { app, found: &[], purge:false, dry_run:false, silent:true }, &mut |_,_| true)?;
+    }
+    Ok(())
+}
+
 fn backup_dir(app: &AppManifest) -> PathBuf {
     std::env::temp_dir().join(format!("GloriaSetup-backup-{}", app.id))
 }
 
 /// Copies `src` into `dst`, never following links and never overwriting a file already in `dst`.
 fn copy_missing(src: &Path, dst: &Path, n: &mut usize) -> io::Result<()> {
+    install_manifest::check_plain_path(dst)?;
+    if let Some(parent) = src.parent() {
+        install_manifest::check_plain_path(parent)?;
+    }
     let md = fs::symlink_metadata(src)?;
     if md.file_type().is_symlink() || install_manifest::is_reparse_point(&md) {
         return Ok(());
@@ -658,6 +773,9 @@ pub fn migrate(mg: &Migration, progress: Progress) -> Result<(), Fail> {
     let app = mg.app;
     let data = data_folders(app, &[]);
     let backup = backup_dir(app);
+    if !mg.purge && data.len() != app.data_folders.len() {
+        return Err(Fail::new(Exit::Error, "cannot resolve all migration destinations"));
+    }
     log!("migrating {} legacy install(s) of {} (purge: {}, dry run: {})", mg.found.len(), app.id, mg.purge, mg.dry_run);
     progress(2.0, "");
 
@@ -674,6 +792,19 @@ pub fn migrate(mg: &Migration, progress: Progress) -> Result<(), Fail> {
         }
         install_manifest::remove_tree_no_follow(&backup, false, &mut |_| {}).map_err(|e| Fail::io(&e, &format!("remove the earlier backup {}", backup.display())))?;
         log!("removed the earlier backup {}", backup.display());
+    }
+    if mg.found.is_empty() { return Ok(()); }
+    if !mg.dry_run {
+        for d in mg.found.iter().filter_map(|f| f.dir.as_ref()) {
+            if d.is_dir() && !sys::close_apps(d, None, Duration::from_secs(8), mg.silent).is_empty() {
+                return Err(Fail::new(Exit::FilesLocked, "err.reasonV"));
+            }
+        }
+        if !mg.purge {
+            fs::create_dir_all(&backup).map_err(|e| Fail::io(&e,"migration backup"))?;
+            fs::write(backup.join("folders.json"), serde_json::to_vec(&app.data_folders).unwrap())
+                .map_err(|e| Fail::io(&e,"migration record"))?;
+        }
     }
     if !mg.purge {
         for (i, d) in data.iter().enumerate().filter(|(_, d)| d.exists()) {
@@ -824,6 +955,7 @@ pub fn uninstall_keep(u: &Uninstall, progress: Progress) -> Result<Vec<Removal>,
         }
         Ok(m)
     };
+    install_manifest::check_plain_path(dir).map_err(|e| Fail::io(&e,"uninstall folder"))?;
     let mut m = load()?;
     let key = app.uninstall_key();
     let reg_dir = sys::reg_read(&key, "InstallLocation");
@@ -835,17 +967,37 @@ pub fn uninstall_keep(u: &Uninstall, progress: Progress) -> Result<Vec<Removal>,
             return Err(Fail::new(Exit::FilesLocked, "err.reasonV"));
         }
         // An interrupted update: restore the version the manifest on disk describes before removing it.
-        recover(dir)?;
+        recover(app, dir)?;
         m = load()?;
     }
     progress(10.0, "");
 
-    let plan = plan_removal(dir, &m);
+    if !ours { m.shortcuts.clear(); }
+    let mut plan = plan_removal(dir, &m);
+    // Keep the executable and manifest available for retry if a tracked file is locked.
+    plan.sort_by_key(|step| match step {
+        Removal::Dir(_) => 3,
+        Removal::File(p) if *p == dir.join(INSTALL_MANIFEST_NAME) => 2,
+        Removal::File(p) if *p == dir.join("uninstall.exe") => 1,
+        _ => 0,
+    });
     let n = plan.len().max(1);
     let mut skipped = 0;
+    if u.purge || u.wipe {
+        remove_data(app, &m.data_folders, dir, u.dry_run)?;
+    }
+    if u.wipe {
+        wipe_install_dir(dir, &m, u.dry_run)?;
+        remove_temp_leftovers(&app.id, u.dry_run);
+    }
     let mut retry = Vec::new();
     for (i, step) in plan.iter().enumerate() {
         let r = install_manifest::execute_removal(std::slice::from_ref(step), u.dry_run);
+        if let Some((path, why)) = r.skipped.first() {
+            if !(u.parent_waits && (*path == dir.join("uninstall.exe") || path == dir)) {
+                return Err(Fail::new(Exit::FilesLocked, format!("err.reasonV|{}: {why}", path.display())));
+            }
+        }
         for s in &r.done {
             log!("{}{s:?}", if u.dry_run { "[dry run] would remove " } else { "removed " });
         }
@@ -862,14 +1014,6 @@ pub fn uninstall_keep(u: &Uninstall, progress: Progress) -> Result<Vec<Removal>,
         progress(10.0 + 60.0 * (i + 1) as f32 / n as f32, &shown);
     }
 
-    if u.purge || u.wipe {
-        progress(75.0, "");
-        remove_data(app, &m.data_folders, dir, u.dry_run);
-    }
-    if u.wipe {
-        wipe_install_dir(dir, &m, u.dry_run);
-        remove_temp_leftovers(&app.id, u.dry_run);
-    }
     if !u.dry_run {
         remove_empty_suite_dir(dir);
     }
@@ -878,7 +1022,7 @@ pub fn uninstall_keep(u: &Uninstall, progress: Progress) -> Result<Vec<Removal>,
         if u.dry_run {
             log!("[dry run] would delete HKCU\\{}\\{key}", registry::UNINSTALL_ROOT);
         } else if let Err(e) = sys::reg_delete(&key) {
-            log!("registry: {e}");
+            return Err(Fail::new(Exit::Error, format!("registry: {e}")));
         }
         for k in registry::context_menu_keys(app) {
             if u.dry_run {
@@ -925,23 +1069,28 @@ pub fn remove_leftovers(u: &Uninstall, retry: &[Removal]) {
 /// "Remove everything": deletes what is still in the install folder after the manifest-driven removal (files the app
 /// wrote there itself, logs, caches) and the folder. Only when setup created that folder, so a folder the user
 /// installed into that already held their own files is never emptied; never follows links.
-fn wipe_install_dir(dir: &Path, m: &InstallManifest, dry_run: bool) {
+fn wipe_install_dir(dir: &Path, m: &InstallManifest, dry_run: bool) -> Result<(), Fail> {
     if !m.created_install_dir {
-        log!("{} existed before the install; leaving files GloriaSetup did not put there", dir.display());
-        return;
+        log!("pre-existing folder, preserving unrelated files");
+        return Ok(());
     }
     let guard = legacy::Guard::from_env(crate::app::env);
-    let sys_dirs = crate::app::system_dirs();
-    if !guard.is_app_folder(dir) || paths::check_install_dir(dir, &sys_dirs, &[]).is_err() {
-        log!("{} is not a folder that is safe to empty; left alone", dir.display());
-        return;
+    if !guard.is_app_folder(dir) || paths::check_install_dir(dir, &crate::app::system_dirs(), &[]).is_err() {
+        return Err(Fail::new(Exit::InvalidArgs, "err.reasonArgs"));
     }
-    let mut n = 0usize;
-    let r = install_manifest::remove_tree_no_follow(dir, dry_run, &mut |p| {
-        n += 1;
-        log!("{}{}", if dry_run { "[dry run] would remove " } else { "removed " }, p.display());
-    });
-    log!("emptied install folder {} ({n} leftover entries): {r:?}", dir.display());
+    // Keep retry information and the trampoline parent until the ordinary removal plan runs.
+    let entries = fs::read_dir(dir).map_err(|e| Fail::io(&e, "read install directory"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| Fail::io(&e, "read directory entry"))?;
+        let name = entry.file_name();
+        if name.eq_ignore_ascii_case(INSTALL_MANIFEST_NAME) || name.eq_ignore_ascii_case("uninstall.exe") {
+            continue;
+        }
+        install_manifest::remove_tree_no_follow(&entry.path(), dry_run, &mut |p| {
+            log!("wipe {}", p.display());
+        }).map_err(|e| Fail::io(&e, "wipe install directory"))?;
+    }
+    Ok(())
 }
 
 /// "Remove everything": the logs, trampoline copies and data backup GloriaSetup put in `%TEMP%` for app `id`. The

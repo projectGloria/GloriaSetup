@@ -41,44 +41,64 @@ fn reporter(job: &Shared, lo: f32, hi: f32) -> impl FnMut(f32, &str) -> bool + '
         if !file.is_empty() {
             st.file = file.to_string();
         }
-        !st.cancel
+        if pct >= 70.0 && !st.cancel { st.committed = true; }
+        st.committed || !st.cancel
     }
 }
 
-/// What a setup does around `engine::install`: remove the installed copy first for a clean reinstall / downgrade, or
-/// when the user picked a different folder; or remove an install made by an older installer (`migrate`).
+/// Managed replacements commit before retiring the previous location. Legacy installers
+/// require a separate migration after preflight.
 struct Plan {
-    remove_first: Option<(PathBuf, bool)>,
+    previous: Option<(PathBuf, bool)>,
     migrate: Vec<Found>,
     silent: bool,
     req: Request,
 }
 
-fn run_plan(src: &Source, plan: &Plan, job: Option<&Shared>) -> Result<(), Fail> {
+fn run_plan(src: &Source, plan: &mut Plan, job: Option<&Shared>) -> Result<(), Fail> {
+    engine::preflight(src, &plan.req.dir, !plan.migrate.is_empty() && !plan.req.dry_run)?;
+    if let Some((_, purge)) = plan.previous.as_ref() {
+        plan.req.purge |= *purge;
+    }
     let mut quiet = |_: f32, _: &str| true;
     if !plan.migrate.is_empty() {
+        if let Some(job) = job {
+            let mut st = job.lock().unwrap();
+            if st.cancel { return Err(Fail::cancelled()); }
+            st.committed = true;
+        }
+        if plan.silent && plan.migrate.iter().any(|f| {
+            !f.dir.as_ref().is_some_and(|d| d.join(src.m.app.main_exe_rel()).is_file())
+                && !f.entry.get("Publisher").is_some_and(|p| p.eq_ignore_ascii_case("Project Gloria"))
+        }) {
+            return Err(Fail { exit: Exit::Error, reason: "err.reasonLegacy".into() });
+        }
         let mg = Migration { app: &src.m.app, found: &plan.migrate, purge: plan.req.purge, dry_run: plan.req.dry_run, silent: plan.silent };
         match job {
             Some(j) => engine::migrate(&mg, &mut reporter(j, 0.0, 20.0))?,
             None => engine::migrate(&mg, &mut quiet)?,
         }
     }
-    if let Some((dir, purge)) = &plan.remove_first {
-        let u = Uninstall { app: &src.m.app, dir: dir.clone(), purge: *purge, wipe: false, dry_run: plan.req.dry_run, wait_pid: None, parent_waits: false };
+    match job {
+        Some(j) => engine::install(src, &plan.req, &mut reporter(j, 0.0, 100.0))?,
+        None => engine::install(src, &plan.req, &mut quiet)?,
+    }
+    if let Some((dir, _)) = plan.previous.as_ref().filter(|(d,_)| !same_dir(d,&plan.req.dir)) {
+        let u = Uninstall { app: &src.m.app, dir: dir.clone(), purge: false, wipe: false, dry_run: plan.req.dry_run, wait_pid: None, parent_waits: false };
         match job {
             Some(j) => engine::uninstall(&u, &mut reporter(j, 0.0, 7.0))?,
             None => engine::uninstall(&u, &mut quiet)?,
         }
     }
-    match job {
-        Some(j) => engine::install(src, &plan.req, &mut reporter(j, 0.0, 100.0)),
-        None => engine::install(src, &plan.req, &mut quiet),
-    }
+    Ok(())
 }
 
 // ───────────────────────────── setup ─────────────────────────────
 
 pub fn setup(args: &Args, src: Source) -> i32 {
+    if !args.dry_run {
+        if let Err(f) = engine::resume(&src.m.app) { return f.exit.code(); }
+    }
     let ex = engine::detect(&src.m.app);
     // Our own key wins; only without it does an install made by an older installer count.
     let legacy = if ex.is_none() { engine::detect_legacy(&src.m.app) } else { Vec::new() };
@@ -124,13 +144,13 @@ fn silent_setup(args: &Args, src: &Source, ex: Option<&Existing>, legacy: Vec<Fo
         return Exit::InvalidArgs.code();
     }
     let clean = matches!(rel, Some(Relation::Downgrade)) || (rel == Some(Relation::Same) && args.purge);
-    let remove_first = ex.filter(|e| e.manifest.is_some() && (clean || !same_dir(&e.dir, &dir))).map(|e| (e.dir.clone(), clean && args.purge));
+    let previous = ex.filter(|e| e.manifest.is_some() && (clean || !same_dir(&e.dir, &dir))).map(|e| (e.dir.clone(), clean && args.purge));
     let opts = ex.and_then(|e| e.manifest.as_ref()).map(|m| m.options.clone()).unwrap_or_default();
     let (start_menu, desktop) = (opts.start_menu_shortcut, opts.desktop_shortcut);
     // Migrating keeps the user's data unless /PURGE.
     let purge = !legacy.is_empty() && args.purge;
-    let plan = Plan { remove_first, migrate: legacy, silent: true, req: Request { dir: dir.clone(), start_menu, desktop, purge, dry_run: args.dry_run, force_close: true } };
-    match run_plan(src, &plan, None) {
+    let mut plan = Plan { previous, migrate: legacy, silent: true, req: Request { dir: dir.clone(), start_menu, desktop, purge, dry_run: args.dry_run, force_close: true } };
+    match run_plan(src, &mut plan, None) {
         Ok(()) => {
             if args.relaunch && !args.dry_run {
                 sys::launch(&dir.join(app.main_exe_rel()));
@@ -192,8 +212,10 @@ fn setup_ui(args: &Args, src: Source, ex: Option<Existing>, legacy: Vec<Found>) 
             if let Some(d) = &args.install_dir {
                 // Same rule as silent mode: a refused `/D=` folder is never installed into.
                 match engine::resolve_dir(&app_m, d) {
-                    Ok(_) if is_legacy_dir(&legacy, d) => a.set_folder(d.to_string_lossy().into_owned()),
-                    Ok(r) => a.set_folder(r.to_string_lossy().into_owned()),
+                    Ok(resolved) => {
+                        a.set_folder(d.to_string_lossy().into_owned());
+                        a.check.final_dir = if is_legacy_dir(&legacy, d) { d.clone() } else { resolved };
+                    }
                     Err(p) => {
                         log!("install folder {} refused: {p:?}", d.display());
                         a.error = Some(ErrorInfo { code: Exit::InvalidArgs.code(), reason: "err.reasonArgs".into(), log: log::display_path() });
@@ -236,16 +258,16 @@ fn setup_ui(args: &Args, src: Source, ex: Option<Existing>, legacy: Vec<Found>) 
                 app.flow = Flow::Install;
                 app.go(Page::Progress, 0.0);
             }
-            let remove_first = existing.filter(|d| clean || !same_dir(d, &dir)).map(|d| (d, clean && app.purge));
+            let previous = existing.filter(|d| clean || !same_dir(d, &dir)).map(|d| (d, clean && app.purge));
             let start_menu = app.start_menu;
             let desktop = app.desktop;
             // From the migrate page: remove the old installs first; the data checkbox there decides `purge`.
             let migrate = if home == Page::Migrate { legacy.as_ref().clone() } else { Vec::new() };
             let purge = !migrate.is_empty() && app.purge;
-            let plan = Plan { remove_first, migrate, silent: false, req: Request { dir: dir.clone(), start_menu, desktop, purge, dry_run, force_close: false } };
+            let mut plan = Plan { previous, migrate, silent: false, req: Request { dir: dir.clone(), start_menu, desktop, purge, dry_run, force_close: false } };
             let src = src.clone();
             std::thread::spawn(move || {
-                let r = run_plan(&src, &plan, Some(&job));
+                let r = run_plan(&src, &mut plan, Some(&job));
                 let mut st = job.lock().unwrap();
                 if r.is_ok() {
                     st.pct = 100.0;
@@ -317,6 +339,10 @@ pub fn uninstaller(args: &Args, src: Source) -> i32 {
             log!("{} has no install manifest for {}: {:?}", dir.display(), app.id, other.err());
             return Exit::Error.code();
         }
+    }
+    if args.dry_run {
+        let u = Uninstall { app: &app, dir, purge: args.purge, wipe: args.wipe, dry_run: true, wait_pid: None, parent_waits: false };
+        return engine::uninstall(&u, &mut |_,_| true).map_or_else(|f| f.exit.code(), |_| 0);
     }
     if args.silent {
         // Wait for the trampoline's result so `uninstall.exe /S` exits with the real code (like any uninstaller a

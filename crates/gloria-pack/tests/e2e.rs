@@ -480,6 +480,23 @@ fn install_update_reinstall_downgrade_uninstall() {
 }
 
 #[test]
+fn downgrade_preserves_untracked_collisions_and_old_install() {
+    let t = TestApp::new("Conflict");
+    let latest = t.pack("0.2.0", "dummy-b.ico");
+    let older = t.pack("0.1.0", "dummy-a.ico");
+    assert_eq!(run(&latest, &["/S", &format!("/D={}", t.install.display())]), 0);
+    let notes = t.install.join("old-notes.txt");
+    std::fs::write(&notes, "user notes").unwrap();
+    t.make_data();
+    assert_ne!(run(&older, &["/S", "/ALLOWDOWNGRADE", "/PURGE"]), 0);
+    assert_eq!(std::fs::read_to_string(notes).unwrap(), "user notes");
+    assert_eq!(t.version(), "0.2.0");
+    assert_eq!(t.reg("DisplayVersion").as_deref(), Some("0.2.0"));
+    assert!(t.data.exists());
+    assert!(t.install.join("uninstall.exe").exists());
+}
+
+#[test]
 fn silent_exit_codes_and_dry_run() {
     let t = TestApp::new("Codes");
     let s = t.pack("0.2.0", "dummy-b.ico");
@@ -528,7 +545,7 @@ fn wipe_leaves_nothing_behind() {
     }
     std::fs::create_dir_all(backup.join("sub")).unwrap();
 
-    assert_eq!(run(&dir.join("uninstall.exe"), &["/S", "/WIPE"]), 0);
+    assert_eq!(run(&dir.join("uninstall.exe"), &["/S", "/WIPE"]), 0, "{}", t.logs());
     wait_gone(&dir);
     assert!(!t.has_key());
     assert!(!t.lnk().exists());
@@ -602,6 +619,7 @@ fn update_killed_mid_commit_is_rolled_back_by_the_next_run() {
         assert!(t.install.join(r".gloria\journal").exists(), "crash at {at} left no journal");
         // The next run recovers first. Stopping it before its own first rename shows the folder as recovery left it.
         assert_eq!(run_env(&s2, &["/S"], &[("GLORIA_TEST_CRASH_AT", "0")]), 99, "probe after {at}");
+        assert_eq!(t.reg("DisplayVersion").as_deref(), Some("0.1.0"));
         assert_eq!(app_files(&t.install), before, "crash at {at}");
         assert_eq!(t.version(), "0.1.0", "crash at {at}");
         assert_eq!(std::fs::read(t.install.join("install-manifest.json")).unwrap(), manifest, "crash at {at}");
@@ -757,6 +775,21 @@ impl Drop for LegacyInstall {
     fn drop(&mut self) {
         let _ = Command::new("reg").args(["delete", &self.key, "/f"]).output();
     }
+}
+
+#[test]
+fn migration_restores_pending_data_after_legacy_key_disappears() {
+    let t = TestApp::new("Resume");
+    let setup = t.pack("0.2.0", "dummy-b.ico");
+    let backup = std::env::temp_dir().join(format!("GloriaSetup-backup-{}", t.id));
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::create_dir(backup.join("0")).unwrap();
+    std::fs::write(backup.join("0/settings.json"), "prior").unwrap();
+    let folders = format!(r#"["%APPDATA%\\{}"]"#, t.data.file_name().unwrap().to_string_lossy());
+    std::fs::write(backup.join("folders.json"), folders).unwrap();
+    assert_eq!(run(&setup, &["/S", &format!("/D={}", t.install.display())]), 0);
+    assert_eq!(std::fs::read_to_string(t.data.join("settings.json")).unwrap(), "prior");
+    assert!(!backup.exists());
 }
 
 #[test]

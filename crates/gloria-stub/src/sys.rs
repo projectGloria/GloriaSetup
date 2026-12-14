@@ -133,6 +133,33 @@ fn open_read(root: HKEY, path: &str, view: REG_SAM_FLAGS) -> Option<HKEY> {
 }
 
 /// Every value of an open key: strings as is, DWORDs as decimal. Other types are skipped.
+pub fn snapshot_registration(key: &str, work: &Path) -> std::io::Result<()> {
+    let values = open_read(HKEY_CURRENT_USER, &subkey(key).to_string_lossy(), REG_SAM_FLAGS(0)).map(|h| {
+        let values = read_values(h);
+        unsafe { let _ = RegCloseKey(h); }
+        values
+    });
+    let file = std::fs::File::create(work.join("registration.json"))?;
+    serde_json::to_writer(&file, &values)?;
+    file.sync_all()
+}
+
+pub fn restore_registration(key: &str, work: &Path) -> Result<(), String> {
+    let p = work.join("registration.json");
+    if !p.exists() { return Ok(()); }
+    let values: Option<std::collections::BTreeMap<String,String>> =
+        serde_json::from_reader(std::fs::File::open(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let Some(values) = values else { return reg_delete(key) };
+    let entries: Vec<_> = values.iter().map(|(k,v)| {
+        let value = match k.as_str() {
+            "EstimatedSize" | "NoModify" | "NoRepair" => RegValue::Dword(v.parse().unwrap_or_default()),
+            _ => RegValue::Sz(v.clone())
+        };
+        (k.as_str(),value)
+    }).collect();
+    reg_write(key,&entries)
+}
+
 fn read_values(h: HKEY) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
     for i in 0.. {

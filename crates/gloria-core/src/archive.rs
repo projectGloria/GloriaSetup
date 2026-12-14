@@ -71,11 +71,15 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
 
 /// Builds the compressed archive from (relative path, bytes) pairs. Returns the archive and its file list.
 pub fn pack(files: &[(String, Vec<u8>)], level: i32) -> io::Result<(Vec<u8>, Vec<FileEntry>)> {
+    pack_with(files, level, |bytes| Ok(std::borrow::Cow::Borrowed(bytes)))
+}
+
+pub fn pack_with<'a,T>(files: &'a [(String,T)], level: i32, load: impl Fn(&'a T) -> io::Result<std::borrow::Cow<'a,[u8]>>) -> io::Result<(Vec<u8>, Vec<FileEntry>)> {
     let mut entries = Vec::new();
     let enc = zstd::stream::Encoder::new(Vec::new(), level)?;
     let mut tar = tar::Builder::new(enc);
     tar.mode(tar::HeaderMode::Deterministic);
-    let mut sorted: Vec<&(String, Vec<u8>)> = files.iter().collect();
+    let mut sorted: Vec<&(String,T)> = files.iter().collect();
     sorted.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
     for w in sorted.windows(2) {
         if w[0].0.eq_ignore_ascii_case(&w[1].0) {
@@ -86,13 +90,14 @@ pub fn pack(files: &[(String, Vec<u8>)], level: i32) -> io::Result<(Vec<u8>, Vec
         if safe_rel_path(rel).is_none() {
             return Err(io::Error::other(format!("unsafe archive path {rel:?}")));
         }
+        let data = load(data)?;
         let mut h = tar::Header::new_gnu();
         h.set_size(data.len() as u64);
         h.set_mode(0o644);
         h.set_entry_type(tar::EntryType::Regular);
         h.set_mtime(0);
-        tar.append_data(&mut h, rel.replace('\\', "/"), data.as_slice())?;
-        entries.push(FileEntry { path: rel.clone(), size: data.len() as u64, sha256: sha256_hex(data) });
+        tar.append_data(&mut h, rel.replace('\\', "/"), data.as_ref())?;
+        entries.push(FileEntry { path: rel.clone(), size: data.len() as u64, sha256: sha256_hex(&data) });
     }
     let enc = tar.into_inner()?;
     Ok((enc.finish()?, entries))
@@ -101,6 +106,10 @@ pub fn pack(files: &[(String, Vec<u8>)], level: i32) -> io::Result<(Vec<u8>, Vec
 /// Streams the archive into `dest`, calling `progress(bytes_written_so_far)` as it goes.
 /// Every path is validated; anything that is not a regular file is skipped.
 pub fn unpack<R: Read>(r: R, dest: &Path, mut progress: impl FnMut(&str, u64)) -> io::Result<Vec<FileEntry>> {
+    unpack_checked(r,dest,|name,n| { progress(name,n); Ok(()) })
+}
+
+pub fn unpack_checked<R: Read>(r: R, dest: &Path, mut progress: impl FnMut(&str,u64) -> io::Result<()>) -> io::Result<Vec<FileEntry>> {
     let dec = zstd::stream::Decoder::new(r)?;
     let mut tar = tar::Archive::new(dec);
     let mut out = Vec::new();
@@ -131,7 +140,7 @@ pub fn unpack<R: Read>(r: R, dest: &Path, mut progress: impl FnMut(&str, u64)) -
             h.update(&buf[..n]);
             size += n as u64;
             total += n as u64;
-            progress(&rel, total);
+            progress(&rel, total)?;
         }
         f.sync_all()?;
         out.push(FileEntry { path: rel, size, sha256: hex(&h.finalize()) });
@@ -150,9 +159,12 @@ pub fn list<R: Read>(r: R) -> io::Result<Vec<FileEntry>> {
             continue;
         }
         let rel = String::from_utf8_lossy(&e.path_bytes()).replace('/', "\\");
-        let mut data = Vec::new();
-        e.read_to_end(&mut data)?;
-        out.push(FileEntry { path: rel, size: data.len() as u64, sha256: sha256_hex(&data) });
+        if safe_rel_path(&rel).is_none() {
+            return Err(io::Error::other("invalid archive path"));
+        }
+        let mut h = Sha256::new();
+        let size = io::copy(&mut e, &mut h)?;
+        out.push(FileEntry { path: rel, size, sha256: hex(&h.finalize()) });
     }
     Ok(out)
 }

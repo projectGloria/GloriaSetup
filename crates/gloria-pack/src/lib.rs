@@ -162,10 +162,13 @@ pub fn pack(o: &Options) -> Result<Packed, String> {
     let tmp = o.out_dir.join(format!(".gloria-pack-{}.tmp.exe", std::process::id()));
 
     // Read the app files.
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    if o.out_dir.canonicalize().map_err(|e| e.to_string())?.starts_with(o.app_dir.canonicalize().map_err(|e| e.to_string())?) {
+        return Err("output directory must be outside the staged app".into());
+    }
+    enum Input { Disk(PathBuf), Memory(Vec<u8>) }
+    let mut files = Vec::new();
     for (rel, path) in archive::list_dir(&o.app_dir).map_err(|e| format!("{}: {e}", o.app_dir.display()))? {
-        let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        files.push((rel, data));
+        files.push((rel, Input::Disk(path)));
     }
 
     // The WebView2 bootstrapper rides in the archive under a reserved folder the engine never installs.
@@ -175,7 +178,7 @@ pub fn pack(o: &Options) -> Result<Packed, String> {
             if !data.starts_with(b"MZ") {
                 return Err(format!("webview2 bootstrapper {} is not an exe", p.display()));
             }
-            files.push((format!("{WEBVIEW2_DIR}\\{WEBVIEW2_SETUP_NAME}"), data));
+            files.push((format!("{WEBVIEW2_DIR}\\{WEBVIEW2_SETUP_NAME}"), Input::Memory(data)));
         }
         (Some(_), false) => return Err("--webview2-bootstrapper needs `needs_webview2 = true` in gloria.toml".into()),
         (None, _) => {}
@@ -206,10 +209,13 @@ pub fn pack(o: &Options) -> Result<Packed, String> {
         check_payload(&uninstaller, "uninstall.exe")?;
     }
     let uninstaller_len = uninstaller.len() as u64;
-    files.push((UNINSTALLER_NAME.to_string(), uninstaller));
+    files.push((UNINSTALLER_NAME.to_string(), Input::Memory(uninstaller)));
 
     // 2. Archive.
-    let (archive_bytes, entries) = archive::pack(&files, o.level).map_err(|e| e.to_string())?;
+    let (archive_bytes, entries) = archive::pack_with(&files, o.level, |input| match input {
+        Input::Disk(path) => std::fs::read(path).map(std::borrow::Cow::Owned),
+        Input::Memory(bytes) => Ok(std::borrow::Cow::Borrowed(bytes.as_slice())),
+    }).map_err(|e| e.to_string())?;
     runtime.unpacked_size = entries.iter().map(|e| e.size).sum();
     runtime.file_count = entries.len() as u64;
 

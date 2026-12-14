@@ -730,7 +730,7 @@ impl<'u, 'a> Ui<'u, 'a> {
                 self.p.pop_opacity();
             }
         }
-        if un {
+        if un || app.status.committed {
             self.footer(false, &[], &[]);
         } else {
             self.footer(false, &[], &[(&self.t("cancel"), Kind::Normal, None, Act::Cancel, true, false)]);
@@ -956,10 +956,12 @@ impl<'u, 'a> Ui<'u, 'a> {
         y = self.data_block(x, y + 12.0, w, "data.remove", true);
         // "Remove everything": lined up with the data checkbox above, with what it adds in a dim line under it.
         let (cx, cw) = (x + 13.0, w - 13.0);
-        y = self.checkbox(cx, y + 10.0, cw, &self.t("un.wipe"), app.wipe, Act::Wipe, true, None);
-        let hf = font(Family::Sans, 400, 11.5).line(1.4);
-        let t = self.p.g.text(hf, &self.t("un.wipeHint"), cw - 26.0, Wrap::Wrap);
-        self.p.text(&t, cx + 26.0, y + 2.0, if app.wipe { DANGER_SOFT } else { DIM });
+        if app.home != Page::Reinstall {
+            y = self.checkbox(cx, y + 10.0, cw, &self.t("un.wipe"), app.wipe, Act::Wipe, true, None);
+            let hf = font(Family::Sans, 400, 11.5).line(1.4);
+            let t = self.p.g.text(hf, &self.t("un.wipeHint"), cw - 26.0, Wrap::Wrap);
+            self.p.text(&t, cx + 26.0, y + 2.0, if app.wipe { DANGER_SOFT } else { DIM });
+        }
         self.footer(
             false,
             &[],
